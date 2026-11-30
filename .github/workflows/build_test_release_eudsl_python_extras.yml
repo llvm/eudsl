@@ -215,9 +215,21 @@ jobs:
             python projects/eudsl-python-extras/examples/cuda_matmul_opt.py
           fi
           
-          pip install py-cpuinfo
-          IS_ARM_9=$(python -c "import cpuinfo; info = cpuinfo.get_cpu_info(); info['arch'].lower().startswith('arm') and info['cpuinfo_version'][0] >= 9")
-          if [[ "$IS_ARM_9" == "True" ]]; then
+          # tiled_arm_matmul.py executes SME instructions, so only run it where
+          # the CPU (and OS) support SME.
+          HAS_SME=0
+          case "$(uname -s)" in
+            Darwin)
+              HAS_SME=$(sysctl -n hw.optional.arm.FEAT_SME 2>/dev/null || echo 0)
+              ;;
+            Linux)
+              if grep -E '^Features' /proc/cpuinfo | grep -qw sme; then
+                HAS_SME=1
+              fi
+              ;;
+          esac
+          echo "HAS_SME=$HAS_SME"
+          if [[ "$HAS_SME" == "1" ]]; then
             python projects/eudsl-python-extras/examples/tiled_arm_matmul.py
           fi
 

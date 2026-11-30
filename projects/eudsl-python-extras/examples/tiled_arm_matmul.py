@@ -10,6 +10,7 @@ from mlir.dialects import builtin
 from mlir.dialects.transform import any_op_t
 from mlir.dialects.transform.extras import named_sequence, apply_patterns
 from mlir.dialects.transform.structured import MatchInterfaceEnum, VectorizeOp
+from mlir.dialects.bufferization import LayoutMapOption
 from mlir.dialects.transform.vector import (
     VectorContractLowering,
 )
@@ -63,9 +64,14 @@ def mod_transform():
         # Step 3: Vectorize
         VectorizeOp(tiled_linalg_op, vector_sizes=[[4], [4], 1])
 
-        # Step 4: Bufferize ahead of TransferReadDropUnitDimsPattern
+        # Step 4: Bufferize ahead of TransferReadDropUnitDimsPattern. Force an
+        # identity (contiguous) layout at function boundaries: the default
+        # inferred layout is fully dynamic, which fails vector-to-ArmSME's
+        # unit-stride requirement on the tile memref's most minor dimension.
         bufferize = transform.bufferization.one_shot_bufferize(
-            module_op, bufferize_function_boundaries=True
+            module_op,
+            function_boundary_type_conversion=LayoutMapOption.IdentityLayoutMap,
+            bufferize_function_boundaries=True,
         )
 
         # Step 5: Match func.func operations
