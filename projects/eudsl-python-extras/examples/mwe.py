@@ -71,6 +71,9 @@ def mod_transform():
 
         @apply_patterns(func_op)
         def pats():
+            # Fold `vector.mask { xfer }` into the xfer's mask operand;
+            # the split/transfer patterns below bail on region-masked xfers.
+            transform.apply_patterns.vector.lower_masked_transfers()
             transform.apply_patterns.vector.lower_contraction(
                 lowering_strategy=VectorContractLowering.OuterProduct
             )
