@@ -430,6 +430,20 @@ class Pipeline(Pipeline):
         )
         return self
 
+    def acc_partition_kernel_loops(self):
+        """Give each OpenACC parallel loop one GPU dimension
+
+        Strip-mines each `scf.parallel` in an `acc.compute_region` over the GPU
+        dimensions in its `acc.par_dims`. Each dimension becomes an outer loop
+        bounded by that dimension's launch width, and the original loop walks the
+        remaining iterations. A `gang(static:N)` loop also gets a chunk loop of
+        width N. The result is the one-dimension-per-loop form that GPU lowering
+        expects.
+
+        """
+        self.add_pass("acc-partition-kernel-loops")
+        return self
+
     def acc_recipe_materialization(self):
         """Materialize OpenACC private, firstprivate and reduction recipes
 
@@ -1522,7 +1536,7 @@ class Pipeline(Pipeline):
         )
         return self
 
-    def bufferization_lower_deallocations(self):
+    def bufferization_lower_deallocations(self, allocation_op: str = None):
         """Lowers `bufferization.dealloc` operations to `memref.dealloc`operations
 
         This pass lowers `bufferization.dealloc` operations to the `memref` dialect.
@@ -1530,12 +1544,21 @@ class Pipeline(Pipeline):
         `FunctionOpInterface`. For the latter, only simple `dealloc` operations can
         be lowered because the library function necessary for the fully generic
         lowering cannot be inserted. In this case, an error will be emitted.
-        Next to `memref.dealloc` operations, it may also emit operations from the
+        Each buffer is freed by the operation that the `buildDealloc` method of
+        the allocation operation's `AllocationOpInterface` builds; the allocation
+        operation is named by the `allocation-op` option and defaults to
+        `memref.alloc`, which builds `memref.dealloc`. The pass fails if that
+        operation is unknown, does not implement the interface, or builds no
+        deallocation. Next to deallocations, it may also emit operations from the
         `arith`, `scf`, and `func` dialects to build conditional deallocations and
         library functions to avoid code-size blow-up.
 
+        Args:
+            allocation_op: The allocation operation whose `AllocationOpInterface::buildDealloc` builds each deallocation.
         """
-        self.add_pass("bufferization-lower-deallocations")
+        self.add_pass(
+            "bufferization-lower-deallocations", **{"allocation-op": allocation_op}
+        )
         return self
 
     def canonicalize(
@@ -3771,6 +3794,7 @@ class Pipeline(Pipeline):
 
         This pass adds a `reflectionMap` field and an accompanying `getBufferForName`
         method to EmitC classes, enabling runtime lookup of class fields by name.
+        Each `reflectionMap` value pairs the field address with its size in bytes.
         Each `emitc.field` is expected to have an attribute (configured by the
         `included-field-attrs` option) that is an array containing a single string
         attribute which will be used as the reflection map key. If none of the specified
@@ -3789,10 +3813,10 @@ class Pipeline(Pipeline):
 
         emitc.class @MyClass {
           emitc.field @field0 : !emitc.array<1xf32> {emitc.field_ref = ["feature0"]}
-          // reflectionMap maps the string "feature0" to the address of @field0
-          emitc.field @reflectionMap : const std::map<string, char*> = {{"feature0", &field0}}
+          // reflectionMap maps the string "feature0" to the address and size of @field0
+          emitc.field @reflectionMap : const std::map<string, pair<char*, size_t>> = {{"feature0", {&field0, sizeof(field0)}}}
           emitc.func @getBufferForName(%name: string) -> char* {
-            return reflectionMap.at(%name)
+            return reflectionMap.at(%name).first
           }
           emitc.func @execute() { ... }
         }
@@ -4545,13 +4569,15 @@ class Pipeline(Pipeline):
         return self
 
     def ownership_based_buffer_deallocation(
-        self, private_function_dynamic_ownership: bool = None
+        self, private_function_dynamic_ownership: bool = None, allocation_op: str = None
     ):
-        """Adds all required dealloc operations for all allocations in the input program
+        """Adds all required dealloc operations for all allocations of an allocation operation in the input program
 
         This pass implements an algorithm to automatically introduce all required
-        deallocation operations for all buffers in the input program. This ensures
-        that the resulting program does not have any memory leaks.
+        deallocation operations for all buffers allocated by the operation named by
+        the `allocation-op` option (by default `memref.alloc`) and all buffers
+        returned by calls. A buffer allocated by any other operation is not
+        deallocated.
 
         The Buffer Deallocation pass operates on the level of operations
         implementing the FunctionOpInterface. Such operations can take MemRefs as
@@ -4575,8 +4601,9 @@ class Pipeline(Pipeline):
           considered an alias.
 
         It is recommended to bufferize all operations first such that no tensor
-        values remain in the IR once this pass is applied. That way all allocated
-        MemRefs will be properly deallocated without any additional manual work.
+        values remain in the IR once this pass is applied. That way all MemRefs
+        allocated by the allocation operation will be properly deallocated without
+        any additional manual work.
         Otherwise, the pass that bufferizes the remaining tensors is responsible to
         add the corresponding deallocation operations. Note that this pass does not
         consider any values of tensor type and assumes that MemRef values defined by
@@ -4672,10 +4699,14 @@ class Pipeline(Pipeline):
 
         Args:
             private_function_dynamic_ownership: Allows to add additional arguments to private functions to dynamically pass ownership of memrefs to callees. This can enable earlier deallocations.
+            allocation_op: The allocation operation whose results the pass owns; the results of any other operation that allocates are not owned. The buffers returned by a call are owned.
         """
         self.add_pass(
             "ownership-based-buffer-deallocation",
-            **{"private-function-dynamic-ownership": private_function_dynamic_ownership}
+            **{
+                "private-function-dynamic-ownership": private_function_dynamic_ownership,
+                "allocation-op": allocation_op,
+            }
         )
         return self
 
