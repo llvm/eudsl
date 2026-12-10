@@ -983,20 +983,24 @@ NB_MODULE(eudsl_tblgen_ext, m) {
                    recordValsInst.type().is(recordValsInstTy) &&
                    !nb::inst_ready(recordValsInst));
 
-            for (const llvm::RecordVal &recordVal : self.getValues()) {
+            // getValues() asserts on sparse defs, which don't store the
+            // fields they inherit unchanged; getAllValues() includes those.
+            llvm::SmallVector<const llvm::RecordVal *> recordVals;
+            self.getAllValues(recordVals);
+            for (const llvm::RecordVal *recordVal : recordVals) {
               std::string name;
               if (const auto *nameInit = llvm::dyn_cast<llvm::StringInit>(
-                      recordVal.getNameInit())) {
+                      recordVal->getNameInit())) {
                 name = nameInit->getValue().str();
               } else if (llvm::isa<llvm::ArgumentInit>(
-                             recordVal.getNameInit())) {
-                name = recordVal.getNameInitAsString();
+                             recordVal->getNameInit())) {
+                name = recordVal->getNameInitAsString();
               } else {
                 self.dump();
                 throw std::runtime_error("unexpected RecordVal::Name");
               }
               nb::setattr(recordValsInst, name.c_str(),
-                          nb::borrow(nb::cast(recordVal)));
+                          nb::borrow(nb::cast(*recordVal)));
             }
             return recordValsInst;
           },
@@ -1061,15 +1065,16 @@ NB_MODULE(eudsl_tblgen_ext, m) {
               -> const llvm::RecordVal * { return self.getValue(Name); },
           "name"_a, nb::rv_policy::reference_internal)
       .def(
-          "get_value",
+          "get_mutable_value",
           [](llvm::Record &self, const llvm::Init *Name) -> llvm::RecordVal * {
-            return self.getValue(Name);
+            return self.getMutableValue(Name);
           },
           "name"_a, nb::rv_policy::reference_internal)
       .def(
-          "get_value",
+          "get_mutable_value",
           [](llvm::Record &self, llvm::StringRef Name) -> llvm::RecordVal * {
-            return self.getValue(Name);
+            return self.getMutableValue(
+                llvm::StringInit::get(self.getRecords(), Name));
           },
           "name"_a, nb::rv_policy::reference_internal)
       .def("add_template_arg", &llvm::Record::addTemplateArg, "arg"_a)
