@@ -197,7 +197,12 @@ public:
            const bool TrackReferenceLocs = false)
       : Lex(SM, Macros), CurMultiClass(nullptr), Records(records),
         NoWarnOnUnusedTemplateArgs(NoWarnOnUnusedTemplateArgs),
-        TrackReferenceLocs(TrackReferenceLocs) {}
+        TrackReferenceLocs(TrackReferenceLocs) {
+    // Clients that track reference locations, like the TableGen language
+    // server, expect every def to store all of its fields.
+    if (TrackReferenceLocs)
+      Records.enableSparseDefs(false);
+  }
 
   std::unordered_map<std::string, SmallVector<const ArgumentInit *, 4>>
   getRecordTemplateArgs() {
