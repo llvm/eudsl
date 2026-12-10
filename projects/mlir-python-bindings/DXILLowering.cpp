@@ -18,8 +18,8 @@
 // GEPs are not assumed to be typed by the buffer element type: MLIR's LLVM IR
 // translation canonicalizes them to `getelementptr [N x i8]` (scaled) or
 // `getelementptr i8` (byte offset) form, and folds zero offsets away. The
-// element type is taken from the loads/stores instead, and the GEP index is
-// rescaled from the GEP's stride to an element index.
+// element type is taken from the loads/stores instead, and the GEP offset is
+// converted to an element index the same way DXILResourceAccess does.
 //
 // The buffer/vector parameter recognition is based on types only:
 //
@@ -71,30 +71,38 @@ Type *detectBufferElementType(Value *BufArg) {
   return nullptr;
 }
 
-// Convert the single index of GEP, which is in units of the GEP's source
-// element type, into an i32 index in units of ElemTy. Returns null if the
-// GEP's offset is not a whole number of elements.
+// Convert GEP's offset into an i32 index in units of ElemTy. Mirrors the
+// offset computation in traverseGEPOffsets in
+// llvm/lib/Target/DirectX/DXILResourceAccess.cpp: a constant offset is
+// accumulated in bytes, otherwise the single index is scaled by the GEP's
+// source element size, then divided by the access size.
 Value *getElementIndex(GetElementPtrInst *GEP, Type *ElemTy) {
   const DataLayout &DL = GEP->getDataLayout();
-  uint64_t Stride = DL.getTypeAllocSize(GEP->getSourceElementType());
-  uint64_t ElemSize = DL.getTypeAllocSize(ElemTy);
-  Value *Idx = GEP->getOperand(1);
   IRBuilder<> B(GEP);
-  Idx = B.CreateSExtOrTrunc(Idx, B.getInt32Ty());
-  if (Stride == ElemSize)
-    return Idx;
-  if (Stride > ElemSize && Stride % ElemSize == 0)
-    return B.CreateMul(Idx, B.getInt32(Stride / ElemSize));
-  if (Stride < ElemSize && ElemSize % Stride == 0) {
-    uint64_t Scale = ElemSize / Stride;
-    if (auto *C = dyn_cast<ConstantInt>(Idx)) {
-      if (C->getSExtValue() % static_cast<int64_t>(Scale) != 0)
-        return nullptr;
-      return B.getInt32(C->getSExtValue() / static_cast<int64_t>(Scale));
-    }
-    return B.CreateExactSDiv(Idx, B.getInt32(Scale));
+  uint64_t IndexScale = DL.getTypeAllocSize(GEP->getSourceElementType());
+  APInt ConstantOffset(DL.getIndexTypeSizeInBits(GEP->getType()), 0);
+  Value *Offset;
+  if (GEP->accumulateConstantOffset(DL, ConstantOffset)) {
+    // We have a constant offset (in bytes).
+    Offset = ConstantInt::get(DL.getIndexType(GEP->getType()), ConstantOffset);
+    IndexScale = 1;
+  } else {
+    Offset = GEP->getOperand(1);
   }
-  return nullptr;
+  Offset = B.CreateSExtOrTrunc(Offset, B.getInt32Ty());
+
+  uint64_t ElemSize = DL.getTypeSizeInBits(ElemTy) / 8;
+  if (!(IndexScale % ElemSize)) {
+    // If our scale is an exact multiple of the access size, adjust the
+    // scaling to avoid an unnecessary division.
+    IndexScale /= ElemSize;
+    ElemSize = 1;
+  }
+  if (IndexScale != 1)
+    Offset = B.CreateMul(Offset, B.getInt32(IndexScale));
+  if (ElemSize != 1)
+    Offset = B.CreateUDiv(Offset, B.getInt32(ElemSize));
+  return Offset;
 }
 
 bool bufferIsWritten(Value *BufArg) {
@@ -139,12 +147,6 @@ void rewriteBufferUses(Value *BufArg, Value *Handle, Type *ElemTy, Module &M) {
         continue;
       }
       Value *Idx = getElementIndex(GEP, ElemTy);
-      if (!Idx) {
-        errs() << "DXILLowering: GEP offset is not a multiple of the element "
-                  "size of "
-               << *ElemTy << ": " << *GEP << "\n";
-        continue;
-      }
       SmallVector<User *, 4> GEPUsers(GEP->users());
       for (User *GU : GEPUsers) {
         if (getAccessType(GU, GEP) != ElemTy) {
