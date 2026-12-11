@@ -15,6 +15,12 @@
 //     `extractelement` on it becomes `@llvm.dx.thread.id(i)`.
 //   * The entry function's signature is rewritten to `void ()`.
 //
+// GEPs are not assumed to be typed by the buffer element type: MLIR's LLVM IR
+// translation canonicalizes them to `getelementptr [N x i8]` (scaled) or
+// `getelementptr i8` (byte offset) form, and folds zero offsets away. The
+// element type is taken from the loads/stores instead, and the GEP offset is
+// converted to an element index the same way DXILResourceAccess does.
+//
 // The buffer/vector parameter recognition is based on types only:
 //
 //   addrspace 1   -> RWBuffer (UAV=1) if any store, else SRV (UAV=0)
@@ -26,6 +32,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/IR/Constants.h"
+#include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
@@ -40,26 +47,71 @@ using namespace llvm;
 
 namespace {
 
+// Return the type accessed by a load/store through Ptr, or null if U is not
+// such an access.
+Type *getAccessType(User *U, Value *Ptr) {
+  if (auto *LI = dyn_cast<LoadInst>(U))
+    if (LI->getPointerOperand() == Ptr)
+      return LI->getType();
+  if (auto *SI = dyn_cast<StoreInst>(U))
+    if (SI->getPointerOperand() == Ptr)
+      return SI->getValueOperand()->getType();
+  return nullptr;
+}
+
 Type *detectBufferElementType(Value *BufArg) {
   for (User *U : BufArg->users()) {
+    if (Type *Ty = getAccessType(U, BufArg))
+      return Ty;
     if (auto *GEP = dyn_cast<GetElementPtrInst>(U))
-      return GEP->getSourceElementType();
-    if (auto *LI = dyn_cast<LoadInst>(U))
-      if (LI->getPointerOperand() == BufArg)
-        return LI->getType();
-    if (auto *SI = dyn_cast<StoreInst>(U))
-      if (SI->getPointerOperand() == BufArg)
-        return SI->getValueOperand()->getType();
+      for (User *GU : GEP->users())
+        if (Type *Ty = getAccessType(GU, GEP))
+          return Ty;
   }
   return nullptr;
+}
+
+// Convert GEP's offset into an i32 index in units of ElemTy. Mirrors the
+// offset computation in traverseGEPOffsets in
+// llvm/lib/Target/DirectX/DXILResourceAccess.cpp: a constant offset is
+// accumulated in bytes, otherwise the single index is scaled by the GEP's
+// source element size, then divided by the access size.
+Value *getElementIndex(GetElementPtrInst *GEP, Type *ElemTy) {
+  const DataLayout &DL = GEP->getDataLayout();
+  IRBuilder<> B(GEP);
+  uint64_t IndexScale = DL.getTypeAllocSize(GEP->getSourceElementType());
+  APInt ConstantOffset(DL.getIndexTypeSizeInBits(GEP->getType()), 0);
+  Value *Offset;
+  if (GEP->accumulateConstantOffset(DL, ConstantOffset)) {
+    // We have a constant offset (in bytes).
+    Offset = ConstantInt::get(DL.getIndexType(GEP->getType()), ConstantOffset);
+    IndexScale = 1;
+  } else {
+    Offset = GEP->getOperand(1);
+  }
+  Offset = B.CreateSExtOrTrunc(Offset, B.getInt32Ty());
+
+  uint64_t ElemSize = DL.getTypeSizeInBits(ElemTy) / 8;
+  if (!(IndexScale % ElemSize)) {
+    // If our scale is an exact multiple of the access size, adjust the
+    // scaling to avoid an unnecessary division.
+    IndexScale /= ElemSize;
+    ElemSize = 1;
+  }
+  if (IndexScale != 1)
+    Offset = B.CreateMul(Offset, B.getInt32(IndexScale));
+  if (ElemSize != 1)
+    Offset = B.CreateUDiv(Offset, B.getInt32(ElemSize));
+  return Offset;
 }
 
 bool bufferIsWritten(Value *BufArg) {
   for (User *U : BufArg->users()) {
     if (auto *GEP = dyn_cast<GetElementPtrInst>(U)) {
       for (User *GU : GEP->users())
-        if (isa<StoreInst>(GU))
-          return true;
+        if (auto *SI = dyn_cast<StoreInst>(GU))
+          if (SI->getPointerOperand() == GEP)
+            return true;
     } else if (auto *SI = dyn_cast<StoreInst>(U)) {
       if (SI->getPointerOperand() == BufArg)
         return true;
@@ -87,9 +139,6 @@ Value *createHandleFromBinding(IRBuilderBase &B, Module &M, Type *ElemTy,
 }
 
 void rewriteBufferUses(Value *BufArg, Value *Handle, Type *ElemTy, Module &M) {
-  LLVMContext &Ctx = M.getContext();
-  Type *I32 = Type::getInt32Ty(Ctx);
-
   SmallVector<User *, 8> Users(BufArg->users());
   for (User *U : Users) {
     if (auto *GEP = dyn_cast<GetElementPtrInst>(U)) {
@@ -97,13 +146,13 @@ void rewriteBufferUses(Value *BufArg, Value *Handle, Type *ElemTy, Module &M) {
         errs() << "DXILLowering: unexpected multi-index GEP: " << *GEP << "\n";
         continue;
       }
-      Value *Idx = GEP->getOperand(1);
-      if (Idx->getType() != I32) {
-        IRBuilder<> CB(GEP);
-        Idx = CB.CreateIntCast(Idx, I32, /*isSigned*/ true);
-      }
+      Value *Idx = getElementIndex(GEP, ElemTy);
       SmallVector<User *, 4> GEPUsers(GEP->users());
       for (User *GU : GEPUsers) {
+        if (getAccessType(GU, GEP) != ElemTy) {
+          errs() << "DXILLowering: unhandled GEP user: " << *GU << "\n";
+          continue;
+        }
         if (auto *LI = dyn_cast<LoadInst>(GU)) {
           IRBuilder<> B(LI);
           Function *LDecl = Intrinsic::getOrInsertDeclaration(
@@ -121,12 +170,12 @@ void rewriteBufferUses(Value *BufArg, Value *Handle, Type *ElemTy, Module &M) {
           B.CreateCall(SDecl,
                        {Handle, Idx, B.getInt32(0), SI->getValueOperand()});
           SI->eraseFromParent();
-        } else {
-          errs() << "DXILLowering: unhandled GEP user: " << *GU << "\n";
         }
       }
       if (GEP->use_empty())
         GEP->eraseFromParent();
+    } else if (getAccessType(U, BufArg) != ElemTy) {
+      errs() << "DXILLowering: unhandled buffer arg user: " << *U << "\n";
     } else if (auto *LI = dyn_cast<LoadInst>(U)) {
       IRBuilder<> B(LI);
       Function *LDecl = Intrinsic::getOrInsertDeclaration(
@@ -137,7 +186,8 @@ void rewriteBufferUses(Value *BufArg, Value *Handle, Type *ElemTy, Module &M) {
       Value *Val = B.CreateExtractValue(Loaded, 0);
       LI->replaceAllUsesWith(Val);
       LI->eraseFromParent();
-    } else if (auto *SI = dyn_cast<StoreInst>(U)) {
+    } else {
+      auto *SI = cast<StoreInst>(U);
       IRBuilder<> B(SI);
       Function *SDecl = Intrinsic::getOrInsertDeclaration(
           &M, Intrinsic::dx_resource_store_rawbuffer,
@@ -145,8 +195,6 @@ void rewriteBufferUses(Value *BufArg, Value *Handle, Type *ElemTy, Module &M) {
       B.CreateCall(
           SDecl, {Handle, B.getInt32(0), B.getInt32(0), SI->getValueOperand()});
       SI->eraseFromParent();
-    } else {
-      errs() << "DXILLowering: unhandled buffer arg user: " << *U << "\n";
     }
   }
 }
