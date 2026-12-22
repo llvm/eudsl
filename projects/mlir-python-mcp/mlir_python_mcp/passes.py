@@ -623,9 +623,15 @@ class Pipeline(Pipeline):
         )
         return self
 
-    def affine_expand_index_ops(self):
-        """Lower affine operations operating on indices into more fundamental operations"""
-        self.add_pass("affine-expand-index-ops")
+    def affine_expand_index_ops(self, use_int_range_analysis: bool = None):
+        """Lower affine operations operating on indices into more fundamental operations
+        Args:
+            use_int_range_analysis: Run integer range analysis to lower provably non-negative scalar `affine.delinearize_index` ops using unsigned division and remainder operations. If the pass input contains a scalar `affine.delinearize_index`, this also disables folding and region simplification in the pass's greedy rewrite.
+        """
+        self.add_pass(
+            "affine-expand-index-ops",
+            **{"use-int-range-analysis": use_int_range_analysis}
+        )
         return self
 
     def affine_expand_index_ops_as_affine(self):
@@ -3747,7 +3753,9 @@ class Pipeline(Pipeline):
     def math_uplift_to_fma(self):
         """Uplift arith ops to math.fma.
 
-        Uplift sequence of addf and mulf ops to math.fma if fastmath flags allows it.
+        Fuse `arith.mulf` and `arith.addf` into `math.fma` when both ops allow
+        contraction. The fused operation rounds only once, using the rounding
+        mode of `arith.addf`.
 
         """
         self.add_pass("math-uplift-to-fma")
