@@ -430,6 +430,36 @@ class Pipeline(Pipeline):
         )
         return self
 
+    def acc_parallel_dim_assignment(
+        self,
+        serialize_unsized_dims: bool = None,
+        override_routine_thread: bool = None,
+        fallback_grid_dim: int = None,
+        preferred_max_blocks_x: int = None,
+    ):
+        """Assign parallel dimensions and launch widths to OpenACC loops
+
+        Assigns GPU parallel dimensions (`acc.par_dims`) to `scf.parallel` loops
+        inside `acc.compute_region` operations and sizes their launch widths
+        (`acc.par_width`).
+
+        Args:
+            serialize_unsized_dims: Set the launch width of every dimension that has no given width to 1
+            override_routine_thread: Replace a given thread width with the default two-dimension width for non-seq routine calls
+            fallback_grid_dim: Grid width for a loop whose trip count is not known: a positive width, a negative value to leave it to the runtime, or 0 for the default block width
+            preferred_max_blocks_x: Largest gridDim.x sized from a trip count; zero or less leaves the hardware limit
+        """
+        self.add_pass(
+            "acc-parallel-dim-assignment",
+            **{
+                "serialize-unsized-dims": serialize_unsized_dims,
+                "override-routine-thread": override_routine_thread,
+                "fallback-grid-dim": fallback_grid_dim,
+                "preferred-max-blocks-x": preferred_max_blocks_x,
+            }
+        )
+        return self
+
     def acc_partition_kernel_loops(self):
         """Give each OpenACC parallel loop one GPU dimension
 
@@ -449,9 +479,9 @@ class Pipeline(Pipeline):
 
         Materializes OpenACC privatization, firstprivate and reduction recipes by
         cloning init, copy, combiner, and destroy into the construct. Replaces recipe
-        references with materialized values (including acc.reduction_init and
-        acc.reduction_combine_region for reductions) and removes unused recipe
-        symbols.
+        references with materialized values (including acc.reduction_init,
+        acc.reduction_combine_region and acc.reduction_destroy for reductions) and
+        removes unused recipe symbols.
 
         """
         self.add_pass("acc-recipe-materialization")
@@ -1549,7 +1579,8 @@ class Pipeline(Pipeline):
         operation is named by the `allocation-op` option and defaults to
         `memref.alloc`, which builds `memref.dealloc`. The pass fails if that
         operation is unknown, does not implement the interface, or builds no
-        deallocation. Next to deallocations, it may also emit operations from the
+        deallocation, or if a buffer's type builds no allocation id. Next to
+        deallocations, it may also emit operations from the
         `arith`, `scf`, and `func` dialects to build conditional deallocations and
         library functions to avoid code-size blow-up.
 
@@ -1801,22 +1832,8 @@ class Pipeline(Pipeline):
 
         This pass converts bufferization operations into memref operations.
 
-        In the current state, this pass only transforms a `bufferization.clone`
-        operation into `memref.alloc` and `memref.copy` operations and
-        `bufferization.dealloc` operations (the same way as the
-        `-bufferization-lower-deallocations` pass). The conversion of `clone`
-        operations is needed, since some clone operations could remain after
-        applying several transformation processes. Currently, only `canonicalize`
-        transforms clone operations or even eliminates them. This can lead to errors
-        if any clone op survived after all conversion passes (starting from the
-        bufferization dialect) are performed.
-
-        See:
-        https://llvm.discourse.group/t/bufferization-error-related-to-memref-clone/4665
-
-        To avoid these errors, this pass can be performed as a last clean-up pass to
-        transform remaining operations and to proceed in other dialects (memref
-        e.g.).
+        In the current state, this pass only transforms `bufferization.dealloc`
+        operations (the same way as the `-bufferization-lower-deallocations` pass).
 
         Note that this pass only transforms the operation without any further
         analyses. This pass does not consider any memory analysis or optimization
@@ -4587,8 +4604,9 @@ class Pipeline(Pipeline):
         definition is available ideally also already adhere to the ABI.
         Otherwise, all MemRef write operations in the input IR must dominate all
         MemRef read operations in the input IR. Then, the pass may modify the input
-        IR by inserting `bufferization.clone` operations such that the output IR
-        adheres to the function boundary ABI:
+        IR by inserting clones, built by the `buildClone` of the allocation
+        operation's `AllocationOpInterface`, such that the output IR adheres to the
+        function boundary ABI:
         * When a MemRef is passed as a function argument, ownership is never
           acquired. It is always the caller's responsibility to deallocate such
           MemRefs.
@@ -4600,6 +4618,9 @@ class Pipeline(Pipeline):
           this context two subviews of the same buffer that don't overlap are also
           considered an alias.
 
+        The pass fails if the allocation operation is unknown or does not implement
+        the interface, or if a clone is needed and cannot be built.
+
         It is recommended to bufferize all operations first such that no tensor
         values remain in the IR once this pass is applied. That way all MemRefs
         allocated by the allocation operation will be properly deallocated without
@@ -4608,8 +4629,7 @@ class Pipeline(Pipeline):
         add the corresponding deallocation operations. Note that this pass does not
         consider any values of tensor type and assumes that MemRef values defined by
         `bufferization.to_buffer` do not return ownership and do not have to be
-        deallocated. `bufferization.to_tensor` operations are handled similarly to
-        `bufferization.clone` operations with the exception that the result value is
+        deallocated. The result value of a `bufferization.to_tensor` operation is
         not handled because it's a tensor (not a MemRef).
 
         Input
@@ -6942,6 +6962,43 @@ class Pipeline(Pipeline):
 
         """
         self.add_pass("xegpu-blocking")
+        return self
+
+    def xegpu_insert_prefetch(self):
+        """Insert prefetch_nd ops for load_nd ops in scf.for loops
+
+        For every `scf.for` loop carrying the discardable attribute
+        `xegpu.prefetch_distance = N : i64`, this pass prefetches the tiles read by
+        the `xegpu.load_nd` ops in the loop body N iterations ahead. A `load_nd` may
+        carry its own `xegpu.prefetch_distance` to override the loop's value; a
+        distance of 0 disables prefetching for that load.
+
+        For a loop `for %iv = %lb to %ub step %s`, prefetching distance N emits
+          - a prologue before the loop prefetching iterations 0 .. N-1, and
+          - a prefetch right before the load for iteration `%iv + N * %s`.
+        If the static trip count is at most N, prefetch only the live iterations
+        in the prologue. If the trip count is unknown, emit the prologue without
+        runtime checks.
+
+        Load offsets may be computed from the induction variable, from loop
+        invariant values, and from scalar integer or index iter_args whose
+        yielded value is `iter_arg + invariant`. Loads with any other offset
+        dependence are left alone.
+
+        The inserted `prefetch_nd` ops use a fresh `create_nd_tdesc` and carry no
+        layout. Layout propagation assigns them a cooperative layout that splits
+        the tile across all subgroups. The pass is meant to run at workgroup level,
+        before layout propagation. It skips loads whose descriptors have rank
+        below two or whose prefetch layout cannot be determined from the Xe target
+        and kernel `known_block_size`. It removes the `xegpu.prefetch_distance`
+        attributes it consumes.
+
+        In-loop prefetches may go past the loop's upper bound. No guard is
+        emitted: block prefetches outside the tensor descriptor's shape are
+        dropped by hardware.
+
+        """
+        self.add_pass("xegpu-insert-prefetch")
         return self
 
     def xegpu_optimize_peephole(self):

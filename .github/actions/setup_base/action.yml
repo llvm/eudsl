@@ -198,6 +198,13 @@ runs:
           git config --global --add safe.directory /__w/eudsl/eudsl
         elif [[ "${{ inputs.os }}" == macos* ]]; then
           brew install ccache ninja
+        elif [[ "${{ inputs.os }}" == "windows" ]]; then
+          # The windows-2022 image dropped unzip from PATH somewhere between
+          # 20261129.381 and 20261213.394; the workflows unpack wheels with it.
+          if ! command -v unzip &> /dev/null; then
+            choco install -y --no-progress unzip
+          fi
+          unzip -v | head -n 1
         fi
 
     - name: "Install Python"

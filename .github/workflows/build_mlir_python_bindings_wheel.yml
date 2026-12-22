@@ -535,6 +535,13 @@ jobs:
             if [[ "$f" == "python_test.py" ]]; then
               continue
             fi
+            if [[ "$f" == "ext.py" ]]; then
+              # testExtDialectCanonicalizationLifetime starts a
+              # ThreadPoolExecutor, and Pyodide can't start threads.
+              python "$GITHUB_WORKSPACE/projects/mlir-python-bindings-wasm/run_upstream_test.py" \
+                "$f" testExtDialectCanonicalizationLifetime
+              continue
+            fi
             python $f
           done
           popd
