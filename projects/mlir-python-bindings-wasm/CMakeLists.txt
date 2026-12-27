@@ -34,6 +34,36 @@ endif()
 find_package(MLIR REQUIRED CONFIG)
 find_package(LLD REQUIRED CONFIG)
 
+# Upstream (llvm/llvm-project#232793) split MLIRAnalysis into component libraries
+# (MLIRAnalysisBase/DataFlow/Presburger). MLIRAnalysis is now an umbrella archive
+# that embeds those same objects. Imported targets depend on both the umbrella and
+# the components, so libMLIRAnalysis.a and libMLIRAnalysisDataFlow.a both reach
+# the libMLIRPythonWasmCAPI.so link, and wasm-ld reports duplicate symbols from
+# DataFlowFramework.cpp.o. Point every dependency on the umbrella at its
+# components (plus what the umbrella adds on top) so it is never linked.
+if(TARGET MLIRAnalysisDataFlow)
+  set(_mlir_analysis_components
+    MLIRAnalysisBase MLIRAnalysisDataFlow MLIRAnalysisPresburger
+    MLIRInferTypeOpInterface)
+  foreach(_tgt IN LISTS MLIR_EXPORTED_TARGETS)
+    if(NOT TARGET ${_tgt})
+      continue()
+    endif()
+    # INTERFACE_LINK_LIBRARIES drives the normal CMake link closure;
+    # MLIR_AGGREGATE_DEP_LIBS_IMPORTED is what add_mlir_aggregate (used by
+    # add_mlir_python_common_capi_library) reads for imported targets.
+    foreach(_prop INTERFACE_LINK_LIBRARIES MLIR_AGGREGATE_DEP_LIBS_IMPORTED)
+      get_target_property(_libs ${_tgt} ${_prop})
+      if(_libs AND "MLIRAnalysis" IN_LIST _libs)
+        list(TRANSFORM _libs REPLACE "^MLIRAnalysis$"
+             "${_mlir_analysis_components}")
+        list(REMOVE_DUPLICATES _libs)
+        set_target_properties(${_tgt} PROPERTIES ${_prop} "${_libs}")
+      endif()
+    endforeach()
+  endforeach()
+endif()
+
 message(STATUS "Using MLIRConfig.cmake in: ${MLIR_DIR}")
 message(STATUS "Using LLVMConfig.cmake in: ${LLVM_DIR}")
 message(STATUS "Using LLDConfig.cmake in: ${LLD_DIR}")
