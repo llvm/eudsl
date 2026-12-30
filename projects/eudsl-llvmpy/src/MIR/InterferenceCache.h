@@ -177,7 +177,6 @@ public:
   class Cursor {
     Entry *CacheEntry = nullptr;
     const BlockInterference *Current = nullptr;
-    static const BlockInterference NoInterference;
 
     void setEntry(Entry *E) {
       Current = nullptr;
@@ -215,9 +214,7 @@ public:
     }
 
     /// moveTo - Move cursor to basic block MBBNum.
-    void moveToBlock(unsigned MBBNum) {
-      Current = CacheEntry ? CacheEntry->get(MBBNum) : &NoInterference;
-    }
+    void moveToBlock(unsigned MBBNum);
 
     /// hasInterference - Return true if the current block has any interference.
     bool hasInterference() {
@@ -237,6 +234,13 @@ public:
     }
   };
 };
+
+// Function-local static (not constexpr: SlotIndex/PointerIntPair is no longer
+// constexpr-constructible) so this header needs no out-of-line definition.
+inline void InterferenceCache::Cursor::moveToBlock(unsigned MBBNum) {
+  static const BlockInterference NoInterference;
+  Current = CacheEntry ? CacheEntry->get(MBBNum) : &NoInterference;
+}
 
 } // end namespace llvm
 
