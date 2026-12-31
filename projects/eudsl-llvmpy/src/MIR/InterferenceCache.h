@@ -37,7 +37,7 @@ class LLVM_LIBRARY_VISIBILITY InterferenceCache {
     SlotIndex First;
     SlotIndex Last;
 
-    BlockInterference() = default;
+    constexpr BlockInterference() {}
   };
 
   /// Entry - A cache entry containing interference information for all aliases
@@ -235,10 +235,10 @@ public:
   };
 };
 
-// Function-local static (not constexpr: SlotIndex/PointerIntPair is no longer
-// constexpr-constructible) so this header needs no out-of-line definition.
+// Out-of-line to avoid bug in GCC <9, which prevents out-of-line (in cpp file)
+// definitions of constexpr static members.
 inline void InterferenceCache::Cursor::moveToBlock(unsigned MBBNum) {
-  static const BlockInterference NoInterference;
+  static constexpr BlockInterference NoInterference;
   Current = CacheEntry ? CacheEntry->get(MBBNum) : &NoInterference;
 }
 
