@@ -56,7 +56,11 @@ class Pipeline(Pipeline):
         )
         return self
 
-    def acc_compute_lowering(self, device_type: "mlir::acc::DeviceType" = None):
+    def acc_compute_lowering(
+        self,
+        device_type: "mlir::acc::DeviceType" = None,
+        kernel_name_suffix: str = None,
+    ):
         """Lower ACC compute constructs to acc.compute_region
 
         Converts ACC frontend compute constructs (`acc.parallel`, `acc.kernels`,
@@ -72,10 +76,20 @@ class Pipeline(Pipeline):
            `acc.serial` are replaced by `acc.kernel_environment` containing
            `acc.compute_region`.
 
+        Each compute construct with a file location also gets the kernel name
+        `<function symbol><line><suffix>` in `kernel_func_name` of its
+        `acc.compute_region`. The suffix is set by `kernel-name-suffix`. For code
+        that was inlined into the function, the line is the one of the outermost
+        call site.
+
         Args:
             device_type: Target device type. One use case is ensuring that device_type-specific clauses are considered. Another is device-specific specializations.
+            kernel_name_suffix: Suffix added to the kernel names, which are made of the function symbol and the line of the compute construct
         """
-        self.add_pass("acc-compute-lowering", **{"device-type": device_type})
+        self.add_pass(
+            "acc-compute-lowering",
+            **{"device-type": device_type, "kernel-name-suffix": kernel_name_suffix}
+        )
         return self
 
     def acc_declare_ctor_dtor_conversion(
@@ -430,6 +444,29 @@ class Pipeline(Pipeline):
         )
         return self
 
+    def acc_offload_registration(self):
+        """Register OpenACC GPU kernels with the offload runtime
+
+        Prepares the GPU modules whose kernels are launched from an
+        `acc.kernel_environment` for registration with the OpenACC offload
+        runtime:
+
+        - The GPU module gets the `#acc.offload_packager` offloading handler, so
+          that the LLVM IR translation embeds its binary in the host object. Any
+          other offloading handler is replaced.
+        - Each kernel of the module gets a host function of the same name with
+          the `acc.offload_entry` attribute. The kernel launch passes the address
+          of that function to the runtime, and the LLVM IR translation registers
+          it as the offloading entry of the kernel.
+
+        The offload runtime is initialized from an embedded device image. If no
+        GPU module has the `#acc.offload_packager` handler, the default OpenACC GPU
+        module gets it, and is created empty if it does not exist.
+
+        """
+        self.add_pass("acc-offload-registration")
+        return self
+
     def acc_parallel_dim_assignment(
         self,
         serialize_unsized_dims: bool = None,
@@ -507,6 +544,25 @@ class Pipeline(Pipeline):
             device_type: Target device type. One use case is ensuring that device_type-specific clauses are considered. Another is device-specific specializations.
         """
         self.add_pass("acc-routine-lowering", **{"device-type": device_type})
+        return self
+
+    def acc_routine_slot_analysis(self):
+        """Analyze the routines of a module for acc-cg-to-gpu
+
+        `acc-cg-to-gpu` lowers one function at a time and may not look into the
+        other functions of the module, which may be lowered at the same time. This
+        pass computes what it needs to know about them: the workgroup memory each
+        `acc routine` takes for its privates, and whether a routine may be called
+        back by the routines it calls.
+
+        Schedule it directly before the `acc-cg-to-gpu` pipelines: the analysis
+        describes the module as it is then, so no pass in between may change
+        calls, routines or their privates. Without it, `acc-cg-to-gpu` places no
+        private of a region that calls a function in shared memory, and keeps the
+        privates of a routine that calls a function on the heap.
+
+        """
+        self.add_pass("acc-routine-slot-analysis")
         return self
 
     def acc_routine_to_gpu_func(self, device_type: "mlir::acc::DeviceType" = None):
